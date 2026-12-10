@@ -1,0 +1,31 @@
+{
+  "name": "colis-tracker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:web": "vite",
+    "dev:worker": "wrangler dev",
+    "dev": "npm run build:web && wrangler dev",
+    "build:web": "vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.worker.json",
+    "db:migrate:local": "wrangler d1 execute colis-tracker-db --local --file=./schema.sql",
+    "db:migrate:remote": "wrangler d1 execute colis-tracker-db --remote --file=./schema.sql",
+    "deploy": "npm run build:web && wrangler deploy"
+  },
+  "dependencies": {
+    "hono": "^4.7.4",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250214.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "wrangler": "^3.109.0"
+  }
+}

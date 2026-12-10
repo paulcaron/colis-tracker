@@ -1,0 +1,22 @@
+# Copier ce fichier vers .dev.vars pour le développement local (ne jamais commiter .dev.vars)
+# En production Cloudflare, configurer avec : npx wrangler secret put NOM_DU_SECRET
+
+# Mot de passe / PIN pour protéger le tableau de bord web (laisser vide en dev local pour désactiver)
+APP_PASSWORD=mon-pin-secret
+
+# Secret partagé avec Google Apps Script & MacroDroid pour sécuriser /api/ingest/*
+INGEST_SECRET=remplacer-par-une-cle-longue-aleatoire
+
+# Clé API Google AI Studio (gratuite : https://aistudio.google.com/apikey)
+GEMINI_API_KEY=
+
+# --- Clés API Transporteurs (toutes optionnelles, activables au fur et à mesure) ---
+# API La Poste Suivi v2 / Okapi (gratuite : https://developer.laposte.fr)
+LAPOSTE_API_KEY=
+
+# 17TRACK API (100 colis gratuits/mois : https://api.17track.net)
+SEVENTEENTRACK_API_KEY=
+
+# Ship24 API (10 colis gratuits/mois en renfort : https://www.ship24.com)
+SHIP24_API_KEY=
+SHIP24_WEBHOOK_SECRET=

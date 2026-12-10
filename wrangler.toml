@@ -1,0 +1,26 @@
+name = "colis-tracker"
+main = "src/worker/index.ts"
+compatibility_date = "2026-12-10"
+
+[observability]
+enabled = true
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = true
+
+[triggers]
+crons = ["*/30 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "colis-tracker-db"
+database_id = "328f1320-051a-465f-8ccc-bfe86270c4ab"
+
+[vars]
+GEMINI_MODEL = "gemini-2.5-flash"
+LAPOSTE_MONTHLY_LIMIT = "0"
+SEVENTEENTRACK_MONTHLY_LIMIT = "100"
+SHIP24_MONTHLY_LIMIT = "10"
