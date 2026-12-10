@@ -20,7 +20,7 @@ database_name = "colis-tracker-db"
 database_id = "328f1320-051a-465f-8ccc-bfe86270c4ab"
 
 [vars]
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 LAPOSTE_MONTHLY_LIMIT = "0"
 SEVENTEENTRACK_MONTHLY_LIMIT = "100"
 SHIP24_MONTHLY_LIMIT = "10"

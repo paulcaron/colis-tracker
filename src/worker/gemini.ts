@@ -124,7 +124,7 @@ Objet : ${opts.subject || '(aucun)'}
 Contenu :
 ${opts.body.slice(0, 7000)}`;
 
-  const model = opts.model || 'gemini-2.5-flash';
+  const model = opts.model || 'gemini-3.5-flash-lite';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(opts.apiKey)}`;
 
   const resp = await fetch(endpoint, {
