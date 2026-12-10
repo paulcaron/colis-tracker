@@ -121,7 +121,8 @@ export function normalizeCarrier(rawCarrier?: string | null, trackingNumber?: st
     if (/^(LP|CN|CAINIAO)[0-9A-Z]{10,}$/i.test(tn)) return { code: 'cainiao', name: 'Cainiao / AliExpress' };
   }
 
-  return rawCarrier?.trim() ? { code: 'other', name: rawCarrier.trim() } : { code: null, name: null };
+  const singleLine = rawCarrier?.split(/[\r\n]/)[0]?.trim() || '';
+  return singleLine && singleLine.length <= 45 ? { code: 'other', name: singleLine } : { code: null, name: null };
 }
 
 export function cleanTrackingNumber(trackingNumber?: string | null): string | null {
