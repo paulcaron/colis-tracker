@@ -285,7 +285,7 @@ app.post('/api/webhooks/ship24', async (c) => {
   const secret = c.env.SHIP24_WEBHOOK_SECRET?.trim();
   if (secret) {
     const auth = c.req.header('Authorization') || '';
-    if (auth !== `Bearer ${secret}`) {
+    if (auth !== `Bearer ${secret}` && auth !== secret) {
       return c.json({ error: 'Invalid Ship24 webhook secret' }, 401);
     }
   }
