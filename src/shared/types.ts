@@ -23,6 +23,8 @@ export interface Parcel {
   status: ParcelStatus;
   status_detail: string | null;
   estimated_delivery: string | null;
+  items: string[];
+  delivery_address: string | null;
   pickup_code: string | null;
   pickup_location: string | null;
   pickup_address: string | null;

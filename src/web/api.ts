@@ -1,10 +1,15 @@
 import type { IngestedMessage, IngestPayload, Parcel, ProviderQuotaInfo } from '../shared/types';
 
 export interface AuthStatus {
+  authRequired: boolean;
   passwordRequired: boolean;
+  googleClientId: string | null;
   authenticated: boolean;
+  userEmail: string | null;
   geminiConfigured: boolean;
   ingestSecretConfigured: boolean;
+  pushConfigured: boolean;
+  vapidPublicKey: string | null;
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -25,8 +30,21 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getAuthStatus: () => request<AuthStatus>('/api/auth/status'),
+  googleLogin: (credential: string) =>
+    request<{ ok: boolean; email: string }>('/api/auth/google', {
+      method: 'POST',
+      body: JSON.stringify({ credential }),
+    }),
   login: (password: string) => request<{ ok: boolean }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ password }) }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  getPushStatus: () =>
+    request<{ configured: boolean; vapidPublicKey: string | null; subscriptionsCount: number }>('/api/push/status'),
+  subscribePush: (sub: { endpoint: string; keys: { p256dh: string; auth: string } }) =>
+    request<{ ok: boolean }>('/api/push/subscribe', { method: 'POST', body: JSON.stringify(sub) }),
+  unsubscribePush: (endpoint: string) =>
+    request<{ ok: boolean }>('/api/push/unsubscribe', { method: 'POST', body: JSON.stringify({ endpoint }) }),
+  testPush: () => request<{ ok: boolean; sent: number; failed: number; removed: number }>('/api/push/test', { method: 'POST' }),
 
   listParcels: (includeArchived = false) =>
     request<{ parcels: Parcel[] }>(`/api/parcels${includeArchived ? '?includeArchived=1' : ''}`),

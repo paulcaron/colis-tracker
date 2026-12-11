@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Archive,
+  Bell,
+  BellOff,
   Check,
   CheckCircle2,
   Clock,
@@ -18,12 +20,31 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShoppingBag,
   Trash2,
   Truck,
   X,
 } from 'lucide-react';
 import type { IngestedMessage, Parcel, ParcelStatus, ProviderQuotaInfo } from '../shared/types';
 import { api, type AuthStatus } from './api';
+
+declare global {
+  interface Window {
+    google?: {
+      accounts?: {
+        id?: {
+          initialize: (opts: {
+            client_id: string;
+            callback: (resp: { credential: string }) => void;
+            auto_select?: boolean;
+          }) => void;
+          renderButton: (el: HTMLElement, opts: Record<string, unknown>) => void;
+          prompt: () => void;
+        };
+      };
+    };
+  }
+}
 
 const STATUS_META: Record<ParcelStatus, { label: string; step: number }> = {
   ordered: { label: 'Commandé', step: 1 },
@@ -56,10 +77,23 @@ function formatDate(iso?: string | null): string {
   }).format(d);
 }
 
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
 export default function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [passwordInput, setPasswordInput] = useState('');
   const [loginError, setLoginError] = useState('');
+  const googleBtnRef = useRef<HTMLDivElement | null>(null);
 
   const [tab, setTab] = useState<'parcels' | 'quotas' | 'simulator'>('parcels');
   const [filter, setFilter] = useState<'active' | 'pickup' | 'archived'>('active');
@@ -70,13 +104,17 @@ export default function App() {
   const [messages, setMessages] = useState<IngestedMessage[]>([]);
   const [loading, setLoading] = useState(false);
 
+  const [pushSupported, setPushSupported] = useState(false);
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+
   const [selectedParcel, setSelectedParcel] = useState<Parcel | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
   }, []);
 
   const copyText = useCallback(
@@ -105,15 +143,154 @@ export default function App() {
     }
   }, [notify]);
 
+  const checkPushState = useCallback(async () => {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      setPushSupported(false);
+      return;
+    }
+    setPushSupported(true);
+    try {
+      const reg = await navigator.serviceWorker.register('/sw.js');
+      const existing = await reg.pushManager.getSubscription();
+      setPushSubscribed(Boolean(existing));
+    } catch {
+      setPushSubscribed(false);
+    }
+  }, []);
+
   useEffect(() => {
     api
       .getAuthStatus()
       .then((s) => {
         setAuth(s);
-        if (s.authenticated) loadAll();
+        if (s.authenticated) {
+          loadAll();
+          checkPushState();
+          const urlParcel = new URLSearchParams(window.location.search).get('parcel');
+          if (urlParcel) {
+            api
+              .getParcel(urlParcel)
+              .then((res) => setSelectedParcel(res.parcel))
+              .catch(() => {});
+          }
+        }
       })
-      .catch(() => setAuth({ passwordRequired: false, authenticated: true, geminiConfigured: false, ingestSecretConfigured: false }));
-  }, [loadAll]);
+      .catch(() =>
+        setAuth({
+          authRequired: false,
+          passwordRequired: false,
+          googleClientId: null,
+          authenticated: true,
+          userEmail: null,
+          geminiConfigured: false,
+          ingestSecretConfigured: false,
+          pushConfigured: false,
+          vapidPublicKey: null,
+        })
+      );
+  }, [loadAll, checkPushState]);
+
+  // Render Google Identity Services Sign-In button when auth gate is visible
+  useEffect(() => {
+    if (!auth || !auth.authRequired || auth.authenticated || !auth.googleClientId) return;
+
+    const initGsi = () => {
+      if (!window.google?.accounts?.id || !googleBtnRef.current) return;
+      window.google.accounts.id.initialize({
+        client_id: auth.googleClientId!,
+        auto_select: true,
+        callback: async (resp) => {
+          setLoginError('');
+          try {
+            await api.googleLogin(resp.credential);
+            const next = await api.getAuthStatus();
+            setAuth(next);
+            loadAll();
+            checkPushState();
+          } catch (err) {
+            setLoginError(err instanceof Error ? err.message : 'Connexion Google refusée');
+          }
+        },
+      });
+      googleBtnRef.current.innerHTML = '';
+      window.google.accounts.id.renderButton(googleBtnRef.current, {
+        theme: 'filled_blue',
+        size: 'large',
+        shape: 'pill',
+        text: 'signin_with',
+        locale: 'fr',
+        width: 280,
+      });
+      window.google.accounts.id.prompt();
+    };
+
+    if (window.google?.accounts?.id) {
+      initGsi();
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = initGsi;
+    document.head.appendChild(script);
+  }, [auth, loadAll, checkPushState]);
+
+  const handleTogglePush = async () => {
+    if (!auth?.vapidPublicKey || !pushSupported) {
+      notify('Notifications push non disponibles sur ce navigateur');
+      return;
+    }
+    setPushBusy(true);
+    try {
+      const reg = await navigator.serviceWorker.register('/sw.js');
+      const existing = await reg.pushManager.getSubscription();
+      if (existing) {
+        await api.unsubscribePush(existing.endpoint);
+        await existing.unsubscribe();
+        setPushSubscribed(false);
+        notify('Alertes push désactivées sur cet appareil');
+      } else {
+        const permission = await Notification.requestPermission();
+        if (permission !== 'granted') {
+          notify('Permission de notification refusée dans le navigateur');
+          return;
+        }
+        const sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(auth.vapidPublicKey),
+        });
+        const json = sub.toJSON();
+        if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) {
+          throw new Error('Clés push invalides');
+        }
+        await api.subscribePush({
+          endpoint: json.endpoint,
+          keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
+        });
+        setPushSubscribed(true);
+        notify('Alertes push activées sur cet appareil !');
+        await api.testPush().catch(() => {});
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Erreur Web Push');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleTestPush = async () => {
+    setPushBusy(true);
+    try {
+      const res = await api.testPush();
+      notify(res.sent > 0 ? `Notification test envoyée (${res.sent} appareil)` : 'Aucun appareil abonné');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Erreur envoi notif');
+    } finally {
+      setPushBusy(false);
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -124,6 +301,7 @@ export default function App() {
       setAuth(s);
       setPasswordInput('');
       loadAll();
+      checkPushState();
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : 'Erreur de connexion');
     }
@@ -156,7 +334,16 @@ export default function App() {
       }
 
       if (!q) return true;
-      return [p.title, p.merchant, p.carrier, p.tracking_number, p.order_number, p.pickup_location, p.pickup_code]
+      return [
+        p.title,
+        p.merchant,
+        p.carrier,
+        p.tracking_number,
+        p.order_number,
+        p.pickup_location,
+        p.pickup_code,
+        ...(p.items || []),
+      ]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(q));
     });
@@ -197,31 +384,40 @@ export default function App() {
     );
   }
 
-  if (auth.passwordRequired && !auth.authenticated) {
+  if (auth.authRequired && !auth.authenticated) {
     return (
       <div className="login-shell">
-        <form className="login-card" onSubmit={handleLogin}>
+        <div className="login-card">
           <div className="brand-icon" style={{ margin: '0 auto 14px', width: 52, height: 52 }}>
             <Lock size={24} color="#fff" />
           </div>
           <h2 style={{ margin: '0 0 6px' }}>ColisTrack</h2>
-          <p style={{ margin: '0 0 18px', color: 'var(--muted)', fontSize: '0.88rem' }}>
-            Entre ton code d&apos;accès pour voir tes colis.
+          <p style={{ margin: '0 0 14px', color: 'var(--muted)', fontSize: '0.88rem' }}>
+            {auth.googleClientId
+              ? 'Connecte-toi avec ton compte Google pour accéder à tes colis.'
+              : 'Entre ton code d’accès pour voir tes colis.'}
           </p>
-          <div className="form-field" style={{ textAlign: 'left', marginBottom: 14 }}>
-            <input
-              type="password"
-              placeholder="Mot de passe / PIN"
-              value={passwordInput}
-              onChange={(e) => setPasswordInput(e.target.value)}
-              autoFocus
-            />
-          </div>
-          {loginError && <p style={{ color: '#fda4af', fontSize: '0.84rem', margin: '0 0 12px' }}>{loginError}</p>}
-          <button type="submit" className="btn btn-primary" style={{ width: '100%' }}>
-            Se connecter
-          </button>
-        </form>
+
+          {auth.googleClientId && <div ref={googleBtnRef} className="google-btn-wrap" />}
+
+          {auth.passwordRequired && (
+            <form onSubmit={handleLogin} style={{ marginTop: auth.googleClientId ? 14 : 0 }}>
+              <div className="form-field" style={{ textAlign: 'left', marginBottom: 12 }}>
+                <input
+                  type="password"
+                  placeholder="Mot de passe / PIN"
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                />
+              </div>
+              <button type="submit" className="btn btn-primary" style={{ width: '100%' }}>
+                Se connecter
+              </button>
+            </form>
+          )}
+
+          {loginError && <p style={{ color: '#fda4af', fontSize: '0.84rem', margin: '12px 0 0' }}>{loginError}</p>}
+        </div>
       </div>
     );
   }
@@ -235,17 +431,27 @@ export default function App() {
           </div>
           <div>
             <h1>ColisTrack</h1>
-            <p>Mails + SMS + Transporteurs</p>
+            <p>{auth.userEmail ? auth.userEmail : 'Mails + SMS + Transporteurs'}</p>
           </div>
         </div>
         <div className="topbar-actions">
+          {auth.pushConfigured && pushSupported && (
+            <button
+              className={`btn btn-icon ${pushSubscribed ? 'btn-emerald' : ''}`}
+              onClick={handleTogglePush}
+              disabled={pushBusy}
+              title={pushSubscribed ? 'Alertes push activées (cliquer pour désactiver)' : 'Activer les alertes push'}
+            >
+              {pushSubscribed ? <Bell size={16} /> : <BellOff size={16} />}
+            </button>
+          )}
           <button className="btn btn-icon" onClick={loadAll} disabled={loading} title="Actualiser">
-            <RefreshCw size={16} className={loading ? 'spin' : ''} />
+            <RefreshCw size={16} />
           </button>
           <button className="btn btn-primary" onClick={() => setShowAddModal(true)}>
             <Plus size={16} /> Ajouter
           </button>
-          {auth.passwordRequired && (
+          {auth.authRequired && (
             <button className="btn btn-icon" onClick={handleLogout} title="Déconnexion">
               <LogOut size={16} />
             </button>
@@ -253,9 +459,21 @@ export default function App() {
         </div>
       </header>
 
+      {auth.pushConfigured && pushSupported && !pushSubscribed && (
+        <div className="push-banner">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Bell size={16} color="#6ee7b7" />
+            <span>Active les alertes push pour être prévenu dès qu&apos;un colis arrive ou est prêt à retirer !</span>
+          </div>
+          <button className="btn btn-emerald btn-sm" onClick={handleTogglePush} disabled={pushBusy}>
+            Activer les alertes
+          </button>
+        </div>
+      )}
+
       {!auth.geminiConfigured && (
         <div className="alert-banner">
-          Mode local sans clé <strong>GEMINI_API_KEY</strong> : un analyseur de secours par règles est actif. Ajoute ta clé gratuite Google AI Studio pour l&apos;extraction IA complète.
+          Mode local sans clé <strong>GEMINI_API_KEY</strong> : un analyseur de secours par règles est actif.
         </div>
       )}
 
@@ -299,7 +517,7 @@ export default function App() {
               <Search size={16} />
               <input
                 type="search"
-                placeholder="Rechercher un colis, marchand, numéro, code..."
+                placeholder="Rechercher un colis, article, marchand, numéro..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
@@ -373,7 +591,17 @@ export default function App() {
         </>
       )}
 
-      {tab === 'quotas' && <QuotasAndLogsView quotas={quotas} messages={messages} />}
+      {tab === 'quotas' && (
+        <QuotasAndLogsView
+          quotas={quotas}
+          messages={messages}
+          pushSubscribed={pushSubscribed}
+          pushSupported={pushSupported && auth.pushConfigured}
+          pushBusy={pushBusy}
+          onTogglePush={handleTogglePush}
+          onTestPush={handleTestPush}
+        />
+      )}
 
       {tab === 'simulator' && (
         <SimulatorView
@@ -435,11 +663,14 @@ function ParcelCard({
   const meta = STATUS_META[parcel.status] || STATUS_META.in_transit;
   const isPickup = parcel.status === 'ready_for_pickup';
   const isException = parcel.status === 'exception';
-  const mapsUrl = parcel.pickup_address || parcel.pickup_location
-    ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-        [parcel.pickup_location, parcel.pickup_address].filter(Boolean).join(' ')
-      )}`
-    : null;
+  const mapsUrl =
+    parcel.pickup_address || parcel.pickup_location
+      ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+          [parcel.pickup_location, parcel.pickup_address].filter(Boolean).join(' ')
+        )}`
+      : null;
+
+  const items = parcel.items || [];
 
   return (
     <article
@@ -466,7 +697,19 @@ function ParcelCard({
         <span className={`badge badge-${parcel.status}`}>{meta.label}</span>
       </div>
 
-      {(parcel.pickup_code || parcel.pickup_location) && (
+      {items.length > 0 && (
+        <div className="items-chips">
+          {items.slice(0, 3).map((item, idx) => (
+            <span key={idx} className="item-chip">
+              <ShoppingBag size={11} color="#94a3b8" />
+              {item}
+            </span>
+          ))}
+          {items.length > 3 && <span className="item-chip">+{items.length - 3} autre(s)</span>}
+        </div>
+      )}
+
+      {(parcel.pickup_code || parcel.pickup_location || parcel.pickup_address) && (
         <div className="pickup-banner" onClick={(e) => e.stopPropagation()}>
           <div>
             {parcel.pickup_code && (
@@ -572,6 +815,8 @@ function ParcelDetailModal({
     carrier: parcel.carrier || '',
     tracking_number: parcel.tracking_number || '',
     status: parcel.status,
+    itemsText: (parcel.items || []).join('\n'),
+    delivery_address: parcel.delivery_address || '',
     pickup_code: parcel.pickup_code || '',
     pickup_location: parcel.pickup_location || '',
     pickup_address: parcel.pickup_address || '',
@@ -595,12 +840,18 @@ function ParcelDetailModal({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const items = form.itemsText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
       const res = await api.updateParcel(parcel.id, {
         title: form.title,
         merchant: form.merchant || null,
         carrier: form.carrier || null,
         tracking_number: form.tracking_number || null,
         status: form.status,
+        items,
+        delivery_address: form.delivery_address || null,
         pickup_code: form.pickup_code || null,
         pickup_location: form.pickup_location || null,
         pickup_address: form.pickup_address || null,
@@ -677,20 +928,39 @@ function ParcelDetailModal({
           </button>
         </div>
 
-        {parcel.pickup_code && (
+        {parcel.items && parcel.items.length > 0 && !editing && (
+          <div className="items-detail-box">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.78rem', fontWeight: 700, color: 'var(--muted)' }}>
+              <ShoppingBag size={13} /> CONTENU DU COLIS ({parcel.items.length})
+            </div>
+            <ul>
+              {parcel.items.map((item, idx) => (
+                <li key={idx}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {(parcel.pickup_code || parcel.pickup_location || parcel.pickup_address) && (
           <div className="pickup-banner" style={{ marginBottom: 16 }}>
             <div>
-              <div className="pickup-code-label">Code de retrait</div>
-              <div className="pickup-code-value">{parcel.pickup_code}</div>
+              {parcel.pickup_code && (
+                <>
+                  <div className="pickup-code-label">Code de retrait</div>
+                  <div className="pickup-code-value">{parcel.pickup_code}</div>
+                </>
+              )}
               {(parcel.pickup_location || parcel.pickup_address) && (
                 <div className="pickup-address">
                   {[parcel.pickup_location, parcel.pickup_address].filter(Boolean).join(' — ')}
                 </div>
               )}
             </div>
-            <button className="btn btn-amber btn-sm" onClick={() => onCopy(parcel.pickup_code!, 'Code')}>
-              <Copy size={13} /> Copier
-            </button>
+            {parcel.pickup_code && (
+              <button className="btn btn-amber btn-sm" onClick={() => onCopy(parcel.pickup_code!, 'Code')}>
+                <Copy size={13} /> Copier
+              </button>
+            )}
           </div>
         )}
 
@@ -699,6 +969,10 @@ function ParcelDetailModal({
             <div className="form-field full">
               <label>Titre</label>
               <input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} required />
+            </div>
+            <div className="form-field full">
+              <label>Contenu du colis (un article par ligne)</label>
+              <textarea rows={3} value={form.itemsText} onChange={(e) => setForm({ ...form, itemsText: e.target.value })} />
             </div>
             <div className="form-field">
               <label>Marchand</label>
@@ -723,7 +997,7 @@ function ParcelDetailModal({
               </select>
             </div>
             <div className="form-field">
-              <label>Code de retrait</label>
+              <label>Code de retrait (relais/locker)</label>
               <input value={form.pickup_code} onChange={(e) => setForm({ ...form, pickup_code: e.target.value })} />
             </div>
             <div className="form-field">
@@ -731,7 +1005,11 @@ function ParcelDetailModal({
               <input value={form.estimated_delivery} onChange={(e) => setForm({ ...form, estimated_delivery: e.target.value })} />
             </div>
             <div className="form-field full">
-              <label>Point relais / Adresse</label>
+              <label>Adresse de livraison (domicile)</label>
+              <input value={form.delivery_address} onChange={(e) => setForm({ ...form, delivery_address: e.target.value })} />
+            </div>
+            <div className="form-field full">
+              <label>Point relais / Locker</label>
               <input value={form.pickup_location} onChange={(e) => setForm({ ...form, pickup_location: e.target.value })} />
             </div>
             <div className="form-field full">
@@ -752,6 +1030,11 @@ function ParcelDetailModal({
                 <strong className="mono" style={{ color: 'var(--text)' }}>
                   {parcel.tracking_number}
                 </strong>
+              </div>
+            )}
+            {parcel.delivery_address && (
+              <div style={{ marginBottom: 6 }}>
+                Adresse de livraison : <strong style={{ color: 'var(--text)' }}>{parcel.delivery_address}</strong>
               </div>
             )}
             <div>
@@ -792,18 +1075,24 @@ function AddParcelModal({ onClose, onCreated }: { onClose: () => void; onCreated
   const [carrier, setCarrier] = useState('');
   const [trackingNumber, setTrackingNumber] = useState('');
   const [pickupCode, setPickupCode] = useState('');
+  const [itemsText, setItemsText] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     try {
+      const items = itemsText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
       await api.createParcel({
         title: title.trim() || undefined,
         merchant: merchant.trim() || null,
         carrier: carrier.trim() || null,
         tracking_number: trackingNumber.trim() || null,
         pickup_code: pickupCode.trim() || null,
+        items,
       });
       await onCreated();
     } finally {
@@ -842,6 +1131,10 @@ function AddParcelModal({ onClose, onCreated }: { onClose: () => void; onCreated
             <input placeholder="Ex : 482910" value={pickupCode} onChange={(e) => setPickupCode(e.target.value)} />
           </div>
           <div className="form-field full">
+            <label>Contenu / Articles (optionnel, un par ligne)</label>
+            <textarea rows={2} placeholder="Ex : Casque Sony WH-1000XM5 × 1" value={itemsText} onChange={(e) => setItemsText(e.target.value)} />
+          </div>
+          <div className="form-field full">
             <button type="submit" className="btn btn-primary" disabled={submitting}>
               {submitting ? 'Enregistrement...' : 'Ajouter et synchroniser'}
             </button>
@@ -852,9 +1145,54 @@ function AddParcelModal({ onClose, onCreated }: { onClose: () => void; onCreated
   );
 }
 
-function QuotasAndLogsView({ quotas, messages }: { quotas: ProviderQuotaInfo[]; messages: IngestedMessage[] }) {
+function QuotasAndLogsView({
+  quotas,
+  messages,
+  pushSubscribed,
+  pushSupported,
+  pushBusy,
+  onTogglePush,
+  onTestPush,
+}: {
+  quotas: ProviderQuotaInfo[];
+  messages: IngestedMessage[];
+  pushSubscribed: boolean;
+  pushSupported: boolean;
+  pushBusy: boolean;
+  onTogglePush: () => void;
+  onTestPush: () => void;
+}) {
   return (
     <div>
+      {pushSupported && (
+        <div className="quota-card" style={{ marginBottom: 18 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div>
+              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Bell size={15} color="#6ee7b7" /> Alertes Push sur cet appareil
+              </strong>
+              <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginTop: 4 }}>
+                Notifie automatiquement en cas de livraison aujourd&apos;hui, mise à disposition en relais (avec code), livraison ou anomalie.
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              {pushSubscribed && (
+                <button className="btn btn-sm" onClick={onTestPush} disabled={pushBusy}>
+                  Tester la notif
+                </button>
+              )}
+              <button
+                className={`btn btn-sm ${pushSubscribed ? 'btn-danger' : 'btn-emerald'}`}
+                onClick={onTogglePush}
+                disabled={pushBusy}
+              >
+                {pushSubscribed ? 'Désactiver' : 'Activer'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="section-title" style={{ marginTop: 4 }}>
         Méta-agrégateur gratuit — Quotas du mois
       </div>

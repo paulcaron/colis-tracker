@@ -2,6 +2,44 @@ import type { EventSource, IngestedMessage, Parcel, ParcelEvent, ParcelStatus, T
 import { STATUS_RANK } from '../shared/types';
 import { buildTrackingUrl, cleanTrackingNumber, normalizeCarrier } from './carriers';
 
+interface RawParcelRow extends Omit<Parcel, 'items'> {
+  items: string | null;
+}
+
+function hydrateParcel(row: RawParcelRow): Parcel {
+  let parsedItems: string[] = [];
+  if (row.items) {
+    try {
+      const val = JSON.parse(row.items);
+      if (Array.isArray(val)) {
+        parsedItems = val.map((x) => String(x).trim()).filter(Boolean);
+      }
+    } catch {
+      parsedItems = [];
+    }
+  }
+  return {
+    ...row,
+    items: parsedItems,
+  };
+}
+
+function mergeItems(existing: string[], incoming?: string[] | null): string[] {
+  if (!incoming || incoming.length === 0) return existing;
+  const cleaned = incoming.map((x) => x.trim()).filter(Boolean);
+  if (cleaned.length === 0) return existing;
+  if (existing.length === 0) return cleaned;
+  const seen = new Set(existing.map((s) => s.toLowerCase()));
+  const merged = [...existing];
+  for (const item of cleaned) {
+    if (!seen.has(item.toLowerCase())) {
+      seen.add(item.toLowerCase());
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 export function nowIso(): string {
   return new Date().toISOString();
 }
@@ -21,8 +59,8 @@ export async function listParcels(db: D1Database, includeArchived = false): Prom
   const query = includeArchived
     ? `SELECT * FROM parcels ORDER BY archived ASC, updated_at DESC`
     : `SELECT * FROM parcels WHERE archived = 0 ORDER BY updated_at DESC`;
-  const { results } = await db.prepare(query).all<Parcel>();
-  const parcels = results || [];
+  const { results } = await db.prepare(query).all<RawParcelRow>();
+  const parcels = (results || []).map(hydrateParcel);
 
   if (parcels.length === 0) return [];
 
@@ -51,8 +89,9 @@ export async function listParcels(db: D1Database, includeArchived = false): Prom
 }
 
 export async function getParcelWithEvents(db: D1Database, id: string): Promise<Parcel | null> {
-  const parcel = await db.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(id).first<Parcel>();
-  if (!parcel) return null;
+  const raw = await db.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(id).first<RawParcelRow>();
+  if (!raw) return null;
+  const parcel = hydrateParcel(raw);
 
   const { results } = await db
     .prepare(`SELECT * FROM parcel_events WHERE parcel_id = ? ORDER BY event_time DESC, created_at DESC`)
@@ -71,8 +110,8 @@ export async function findExistingParcel(
   opts: { id?: string | null; trackingNumber?: string | null; orderNumber?: string | null; merchant?: string | null }
 ): Promise<Parcel | null> {
   if (opts.id) {
-    const byId = await db.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(opts.id).first<Parcel>();
-    if (byId) return byId;
+    const byId = await db.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(opts.id).first<RawParcelRow>();
+    if (byId) return hydrateParcel(byId);
   }
 
   const tn = cleanTrackingNumber(opts.trackingNumber);
@@ -80,16 +119,16 @@ export async function findExistingParcel(
     const byTn = await db
       .prepare(`SELECT * FROM parcels WHERE UPPER(REPLACE(REPLACE(tracking_number, ' ', ''), '-', '')) = ? ORDER BY updated_at DESC LIMIT 1`)
       .bind(tn)
-      .first<Parcel>();
-    if (byTn) return byTn;
+      .first<RawParcelRow>();
+    if (byTn) return hydrateParcel(byTn);
   }
 
   if (opts.orderNumber && opts.orderNumber.trim().length >= 4) {
     const byOrder = await db
       .prepare(`SELECT * FROM parcels WHERE LOWER(order_number) = LOWER(?) AND archived = 0 ORDER BY updated_at DESC LIMIT 1`)
       .bind(opts.orderNumber.trim())
-      .first<Parcel>();
-    if (byOrder) return byOrder;
+      .first<RawParcelRow>();
+    if (byOrder) return hydrateParcel(byOrder);
   }
 
   return null;
@@ -112,6 +151,8 @@ export interface UpsertParcelInput {
   status?: ParcelStatus | null;
   status_detail?: string | null;
   estimated_delivery?: string | null;
+  items?: string[] | null;
+  delivery_address?: string | null;
   pickup_code?: string | null;
   pickup_location?: string | null;
   pickup_address?: string | null;
@@ -119,7 +160,10 @@ export interface UpsertParcelInput {
   notes?: string | null;
 }
 
-export async function upsertParcel(db: D1Database, input: UpsertParcelInput): Promise<{ parcel: Parcel; created: boolean }> {
+export async function upsertParcel(
+  db: D1Database,
+  input: UpsertParcelInput
+): Promise<{ parcel: Parcel; created: boolean; previousStatus: ParcelStatus | null }> {
   const existing = await findExistingParcel(db, {
     id: input.matchedParcelId,
     trackingNumber: input.tracking_number,
@@ -139,6 +183,7 @@ export async function upsertParcel(db: D1Database, input: UpsertParcelInput): Pr
       input.title && input.title.trim().length > 2 && (existing.title.startsWith('Colis ') || existing.title === 'Commande')
         ? input.title.trim()
         : existing.title;
+    const nextItems = mergeItems(existing.items, input.items);
 
     await db
       .prepare(
@@ -153,6 +198,8 @@ export async function upsertParcel(db: D1Database, input: UpsertParcelInput): Pr
           status = ?,
           status_detail = ?,
           estimated_delivery = ?,
+          items = ?,
+          delivery_address = ?,
           pickup_code = ?,
           pickup_location = ?,
           pickup_address = ?,
@@ -173,6 +220,8 @@ export async function upsertParcel(db: D1Database, input: UpsertParcelInput): Pr
         nextStatus,
         input.status_detail?.trim() || existing.status_detail,
         input.estimated_delivery?.trim() || existing.estimated_delivery,
+        nextItems.length > 0 ? JSON.stringify(nextItems) : null,
+        input.delivery_address?.trim() || existing.delivery_address,
         input.pickup_code?.trim() || existing.pickup_code,
         input.pickup_location?.trim() || existing.pickup_location,
         input.pickup_address?.trim() || existing.pickup_address,
@@ -184,8 +233,8 @@ export async function upsertParcel(db: D1Database, input: UpsertParcelInput): Pr
       )
       .run();
 
-    const updated = (await db.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(existing.id).first<Parcel>())!;
-    return { parcel: updated, created: false };
+    const updatedRaw = (await db.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(existing.id).first<RawParcelRow>())!;
+    return { parcel: hydrateParcel(updatedRaw), created: false, previousStatus: existing.status };
   }
 
   const id = generateId('pcl');
@@ -193,16 +242,17 @@ export async function upsertParcel(db: D1Database, input: UpsertParcelInput): Pr
     input.title?.trim() ||
     (input.merchant?.trim() ? `Colis ${input.merchant.trim()}` : normalized.name ? `Colis ${normalized.name}` : 'Nouveau colis');
   const status: ParcelStatus = input.status || (tn ? 'shipped' : 'ordered');
+  const items = mergeItems([], input.items);
 
   await db
     .prepare(
       `INSERT INTO parcels (
         id, title, merchant, order_number, carrier, carrier_code,
         tracking_number, tracking_url, status, status_detail,
-        estimated_delivery, pickup_code, pickup_location, pickup_address,
+        estimated_delivery, items, delivery_address, pickup_code, pickup_location, pickup_address,
         pickup_deadline, tracker_provider, tracker_external_id,
         tracker_last_sync_at, notes, archived, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', NULL, NULL, ?, 0, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', NULL, NULL, ?, 0, ?, ?)`
     )
     .bind(
       id,
@@ -216,6 +266,8 @@ export async function upsertParcel(db: D1Database, input: UpsertParcelInput): Pr
       status,
       input.status_detail?.trim() || null,
       input.estimated_delivery?.trim() || null,
+      items.length > 0 ? JSON.stringify(items) : null,
+      input.delivery_address?.trim() || null,
       input.pickup_code?.trim() || null,
       input.pickup_location?.trim() || null,
       input.pickup_address?.trim() || null,
@@ -226,8 +278,8 @@ export async function upsertParcel(db: D1Database, input: UpsertParcelInput): Pr
     )
     .run();
 
-  const created = (await db.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(id).first<Parcel>())!;
-  return { parcel: created, created: true };
+  const createdRaw = (await db.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(id).first<RawParcelRow>())!;
+  return { parcel: hydrateParcel(createdRaw), created: true, previousStatus: null };
 }
 
 export async function addParcelEvent(
@@ -278,10 +330,11 @@ export async function updateParcelTrackerMeta(
   status?: ParcelStatus,
   statusDetail?: string | null,
   estimatedDelivery?: string | null
-): Promise<void> {
+): Promise<{ previousStatus: ParcelStatus; parcel: Parcel } | null> {
   const now = nowIso();
-  const current = await db.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(parcelId).first<Parcel>();
-  if (!current) return;
+  const currentRaw = await db.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(parcelId).first<RawParcelRow>();
+  if (!currentRaw) return null;
+  const current = hydrateParcel(currentRaw);
 
   const nextStatus = status && shouldAdvanceStatus(current.status, status) ? status : current.status;
   await db
@@ -298,6 +351,9 @@ export async function updateParcelTrackerMeta(
     )
     .bind(provider, externalId, now, nextStatus, statusDetail || null, estimatedDelivery || null, now, parcelId)
     .run();
+
+  const updatedRaw = (await db.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(parcelId).first<RawParcelRow>())!;
+  return { previousStatus: current.status, parcel: hydrateParcel(updatedRaw) };
 }
 
 export async function getIngestedByExternalId(db: D1Database, externalId: string): Promise<IngestedMessage | null> {

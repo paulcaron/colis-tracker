@@ -1,10 +1,10 @@
 /**
- * ColisTrack — Collecteur Gmail 24/7 (Google Apps Script)
+ * ColisTrack — Collecteur & Rangeur Gmail 24/7 (Google Apps Script)
  *
  * Installation (3 minutes) :
  * 1. Ouvre https://script.google.com avec ton compte Gmail
  * 2. Nouveau projet -> colle ce code dans Code.gs
- * 3. Remplis WORKER_URL et INGEST_SECRET ci-dessous
+ * 3. Remplis WORKER_URL, INGEST_SECRET et SMS_ALIAS ci-dessous
  * 4. Exécute une première fois la fonction `setupTrigger()` (et accepte les permissions Gmail)
  *    -> Le script tournera automatiquement toutes les 5 minutes dans le cloud Google !
  */
@@ -18,6 +18,15 @@ const CONFIG = {
 
   // Alias Gmail utilisé par MacroDroid pour transférer les SMS (optionnel) :
   SMS_ALIAS: 'ton-email+colis@gmail.com',
+
+  // Adresse secondaire transférée (optionnel, ex. Hotmail -> applique le libellé Hotmail)
+  FORWARDED_FROM_EMAIL: '',
+
+  // Rangement automatique de la boîte Gmail
+  AUTO_LABEL_PARCELS: 'Colis',
+  AUTO_LABEL_SMS: 'SMS-Colis',
+  AUTO_ARCHIVE_SMS: true, // Archive automatiquement les SMS transférés pour ne pas encombrer la boîte de réception
+  AUTO_LABEL_FORWARDED: 'Hotmail',
 
   // Fenêtre de scan (3 jours pour rattraper facilement les fils de discussion mis à jour)
   LOOKBACK_QUERY: 'newer_than:3d',
@@ -72,10 +81,34 @@ const PARCEL_QUERY = [
   '-in:spam',
 ].join(' ');
 
+function getOrCreateLabel(name) {
+  if (!name) return null;
+  return GmailApp.getUserLabelByName(name) || GmailApp.createLabel(name);
+}
+
+function organizeForwardedInbox() {
+  if (!CONFIG.FORWARDED_FROM_EMAIL || !CONFIG.AUTO_LABEL_FORWARDED) return;
+  const label = getOrCreateLabel(CONFIG.AUTO_LABEL_FORWARDED);
+  if (!label) return;
+  const threads = GmailApp.search(
+    CONFIG.LOOKBACK_QUERY + ' to:' + CONFIG.FORWARDED_FROM_EMAIL + ' -label:' + CONFIG.AUTO_LABEL_FORWARDED,
+    0,
+    30
+  );
+  for (const t of threads) {
+    t.addLabel(label);
+  }
+}
+
 function syncRecentEmails() {
   if (CONFIG.WORKER_URL.includes('TON-SOUS-DOMAINE')) {
     throw new Error('Configure CONFIG.WORKER_URL et CONFIG.INGEST_SECRET avant de lancer le script.');
   }
+
+  organizeForwardedInbox();
+
+  const parcelLabel = getOrCreateLabel(CONFIG.AUTO_LABEL_PARCELS);
+  const smsLabel = getOrCreateLabel(CONFIG.AUTO_LABEL_SMS);
 
   const props = PropertiesService.getScriptProperties();
   const seenRaw = props.getProperty('PROCESSED_IDS') || '[]';
@@ -129,14 +162,29 @@ function syncRecentEmails() {
         seenSet.add(msgId);
         seenIds.push(msgId);
         sentCount++;
-        Logger.log('OK [' + code + '] ' + subject + ' -> ' + resp.getContentText().slice(0, 180));
+
+        const text = resp.getContentText();
+        let resJson = {};
+        try {
+          resJson = JSON.parse(text);
+        } catch (e) {}
+
+        // Rangement automatique dans Gmail
+        if (isSms) {
+          if (smsLabel) thread.addLabel(smsLabel);
+          if (CONFIG.AUTO_ARCHIVE_SMS) thread.moveToArchive();
+        }
+        if ((resJson.status === 'created' || resJson.status === 'updated') && parcelLabel) {
+          thread.addLabel(parcelLabel);
+        }
+
+        Logger.log('OK [' + code + '] ' + subject + ' -> ' + text.slice(0, 180));
       } else {
         Logger.log('ERR [' + code + '] ' + subject + ' -> ' + resp.getContentText().slice(0, 200));
       }
     }
   }
 
-  // Garde les 1500 derniers IDs traités (évite de dépasser la limite PropertiesService)
   if (seenIds.length > 1500) {
     seenIds = seenIds.slice(seenIds.length - 1500);
   }
@@ -144,9 +192,6 @@ function syncRecentEmails() {
   Logger.log('Sync terminée : ' + sentCount + ' nouveau(x) message(s) envoyé(s).');
 }
 
-/**
- * Exécuter UNE SEULE FOIS pour installer le déclencheur automatique toutes les 5 minutes.
- */
 function setupTrigger() {
   const existing = ScriptApp.getProjectTriggers();
   for (const t of existing) {
@@ -158,9 +203,6 @@ function setupTrigger() {
   syncRecentEmails();
 }
 
-/**
- * Optionnel : réinitialise la mémoire locale si tu veux re-scanner les 3 derniers jours.
- */
 function resetProcessedCache() {
   PropertiesService.getScriptProperties().deleteProperty('PROCESSED_IDS');
 }

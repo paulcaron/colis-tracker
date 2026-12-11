@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS parcels (
   -- ordered | shipped | in_transit | out_for_delivery | ready_for_pickup | delivered | exception
   status_detail TEXT,
   estimated_delivery TEXT,
+  items TEXT,
+  -- JSON array of item strings
+  delivery_address TEXT,
   pickup_code TEXT,
   pickup_location TEXT,
   pickup_address TEXT,
@@ -74,4 +77,14 @@ CREATE TABLE IF NOT EXISTS provider_quotas (
   monthly_limit INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (provider, month_key)
+);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id TEXT PRIMARY KEY,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  user_agent TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );

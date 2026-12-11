@@ -20,6 +20,14 @@ import {
   type WorkerEnv,
 } from './trackers';
 import { buildTrackingUrl, cleanTrackingNumber, normalizeCarrier } from './carriers';
+import { verifyGoogleIdToken } from './googleAuth';
+import {
+  deletePushSubscription,
+  listPushSubscriptions,
+  notifyIfImportantStatusChange,
+  savePushSubscription,
+  sendPushToAll,
+} from './webpush';
 
 const app = new Hono<{ Bindings: WorkerEnv }>();
 
@@ -29,23 +37,48 @@ async function sha256Hex(input: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function computeSessionToken(password: string): Promise<string> {
-  return sha256Hex(`colis-tracker-session::${password}`);
+function getSessionSigningKey(env: WorkerEnv): string | null {
+  return env.SESSION_SECRET?.trim() || env.INGEST_SECRET?.trim() || env.APP_PASSWORD?.trim() || null;
 }
 
-async function isDashboardAuthenticated(c: { env: WorkerEnv; req: { header: (name: string) => string | undefined } }, cookieVal?: string): Promise<boolean> {
+async function computeSessionToken(env: WorkerEnv, identity: string): Promise<string> {
+  const key = getSessionSigningKey(env) || 'dev';
+  const sig = await sha256Hex(`colis-tracker-session::${identity}::${key}`);
+  return `${identity}|${sig}`;
+}
+
+async function verifySessionCookie(env: WorkerEnv, cookieVal?: string): Promise<string | null> {
+  if (!cookieVal) return null;
+  const idx = cookieVal.lastIndexOf('|');
+  if (idx <= 0) return null;
+  const identity = cookieVal.slice(0, idx);
+  const expected = await computeSessionToken(env, identity);
+  if (cookieVal === expected) return identity;
+  return null;
+}
+
+function isAuthRequired(env: WorkerEnv): boolean {
+  return Boolean(env.GOOGLE_CLIENT_ID?.trim() || env.APP_PASSWORD?.trim());
+}
+
+async function isDashboardAuthenticated(
+  c: { env: WorkerEnv; req: { header: (name: string) => string | undefined } },
+  cookieVal?: string
+): Promise<boolean> {
+  if (!isAuthRequired(c.env)) return true; // Local dev without auth configured
+  const identity = await verifySessionCookie(c.env, cookieVal);
+  if (identity) return true;
+
+  // Backward-compatible Bearer token for API calls when APP_PASSWORD is set
   const appPassword = c.env.APP_PASSWORD?.trim();
-  if (!appPassword) return true; // Local dev without password
-  const expected = await computeSessionToken(appPassword);
-  if (cookieVal && cookieVal === expected) return true;
   const auth = c.req.header('Authorization') || '';
-  if (auth === `Bearer ${appPassword}` || auth === `Bearer ${expected}`) return true;
+  if (appPassword && auth === `Bearer ${appPassword}`) return true;
   return false;
 }
 
 function isIngestAuthorized(env: WorkerEnv, authHeader?: string, queryToken?: string): boolean {
   const secret = env.INGEST_SECRET?.trim();
-  if (!secret) return true; // Local dev convenience
+  if (!secret) return true;
   if (authHeader === `Bearer ${secret}` || authHeader === secret) return true;
   if (queryToken && queryToken === secret) return true;
   return false;
@@ -58,32 +91,67 @@ app.get('/api/health', (c) => {
 
 // Auth endpoints
 app.get('/api/auth/status', async (c) => {
-  const passwordRequired = Boolean(c.env.APP_PASSWORD?.trim());
-  const authenticated = await isDashboardAuthenticated(c, getCookie(c, 'colis_session'));
+  const googleClientId = c.env.GOOGLE_CLIENT_ID?.trim() || null;
+  const passwordEnabled = Boolean(c.env.APP_PASSWORD?.trim());
+  const authRequired = isAuthRequired(c.env);
+  const cookieVal = getCookie(c, 'colis_session');
+  const userEmail = await verifySessionCookie(c.env, cookieVal);
+  const authenticated = await isDashboardAuthenticated(c, cookieVal);
+
   return c.json({
-    passwordRequired,
+    authRequired,
+    passwordRequired: passwordEnabled,
+    googleClientId,
     authenticated,
+    userEmail,
     geminiConfigured: Boolean(c.env.GEMINI_API_KEY),
     ingestSecretConfigured: Boolean(c.env.INGEST_SECRET),
+    pushConfigured: Boolean(c.env.VAPID_PUBLIC_KEY && c.env.VAPID_PRIVATE_JWK),
+    vapidPublicKey: c.env.VAPID_PUBLIC_KEY || null,
   });
+});
+
+app.post('/api/auth/google', async (c) => {
+  const googleClientId = c.env.GOOGLE_CLIENT_ID?.trim();
+  if (!googleClientId) {
+    return c.json({ error: 'Google Sign-In non configuré' }, 400);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { credential?: string };
+  if (!body.credential) {
+    return c.json({ error: 'Jeton Google manquant' }, 400);
+  }
+  try {
+    const user = await verifyGoogleIdToken(body.credential, googleClientId, c.env.ALLOWED_EMAIL);
+    const token = await computeSessionToken(c.env, user.email);
+    setCookie(c, 'colis_session', token, {
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: c.req.url.startsWith('https://'),
+      path: '/',
+      maxAge: 60 * 60 * 24 * 90, // 90 jours
+    });
+    return c.json({ ok: true, email: user.email, name: user.name });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Échec authentification Google' }, 401);
+  }
 });
 
 app.post('/api/auth/login', async (c) => {
   const appPassword = c.env.APP_PASSWORD?.trim();
   if (!appPassword) {
-    return c.json({ ok: true });
+    return c.json({ error: 'Connexion par mot de passe désactivée — utilise Google' }, 400);
   }
   const body = (await c.req.json().catch(() => ({}))) as { password?: string };
   if (!body.password || body.password !== appPassword) {
     return c.json({ error: 'Mot de passe incorrect' }, 401);
   }
-  const token = await computeSessionToken(appPassword);
+  const token = await computeSessionToken(c.env, c.env.ALLOWED_EMAIL?.trim() || 'owner');
   setCookie(c, 'colis_session', token, {
     httpOnly: true,
     sameSite: 'Lax',
     secure: c.req.url.startsWith('https://'),
     path: '/',
-    maxAge: 60 * 60 * 24 * 30, // 30 jours
+    maxAge: 60 * 60 * 24 * 90,
   });
   return c.json({ ok: true });
 });
@@ -93,7 +161,7 @@ app.post('/api/auth/logout', (c) => {
   return c.json({ ok: true });
 });
 
-// Core ingestion handler (shared by /api/ingest/email, /api/ingest/sms, and dashboard simulator)
+// Core ingestion handler
 async function processIngestion(env: WorkerEnv, payload: IngestPayload) {
   const source = payload.source === 'sms' ? 'sms' : 'email';
   const sender = (payload.sender || '').trim();
@@ -163,7 +231,7 @@ async function processIngestion(env: WorkerEnv, payload: IngestPayload) {
       return { status: 'ignored', reason: parsed.ignore_reason || 'Non identifié comme colis physique' };
     }
 
-    const { parcel, created } = await upsertParcel(env.DB, {
+    const { parcel, created, previousStatus } = await upsertParcel(env.DB, {
       matchedParcelId: parsed.matched_parcel_id,
       title: parsed.title,
       merchant: parsed.merchant,
@@ -174,6 +242,8 @@ async function processIngestion(env: WorkerEnv, payload: IngestPayload) {
       status: parsed.status,
       status_detail: parsed.status_detail || parsed.event_summary,
       estimated_delivery: parsed.estimated_delivery,
+      items: parsed.items,
+      delivery_address: parsed.delivery_address,
       pickup_code: parsed.pickup_code,
       pickup_location: parsed.pickup_location,
       pickup_address: parsed.pickup_address,
@@ -203,7 +273,10 @@ async function processIngestion(env: WorkerEnv, payload: IngestPayload) {
       matched_parcel_id: parcel.id,
     });
 
-    // Trigger carrier API router if tracking number exists (respects free quotas automatically)
+    // Send Web Push alert if status transitioned to an actionable/important state
+    await notifyIfImportantStatusChange(env.DB, env, previousStatus, parcel);
+
+    // Trigger carrier API router if tracking number exists
     const syncResult = await syncParcelWithCarrierApi(env, parcel);
 
     return {
@@ -294,30 +367,56 @@ app.post('/api/webhooks/ship24', async (c) => {
   return c.json({ ok: true, ...result });
 });
 
-// Dashboard-authenticated middleware for management endpoints
-app.use('/api/parcels/*', async (c, next) => {
-  if (!(await isDashboardAuthenticated(c, getCookie(c, 'colis_session')))) {
-    return c.json({ error: 'Authentification requise' }, 401);
-  }
-  await next();
+// Dashboard-authenticated middleware
+for (const path of ['/api/parcels/*', '/api/parcels', '/api/quotas', '/api/messages', '/api/push/*']) {
+  app.use(path, async (c, next) => {
+    if (!(await isDashboardAuthenticated(c, getCookie(c, 'colis_session')))) {
+      return c.json({ error: 'Authentification requise' }, 401);
+    }
+    await next();
+  });
+}
+
+// Web Push subscription endpoints
+app.get('/api/push/status', async (c) => {
+  const subs = await listPushSubscriptions(c.env.DB);
+  return c.json({
+    configured: Boolean(c.env.VAPID_PUBLIC_KEY && c.env.VAPID_PRIVATE_JWK),
+    vapidPublicKey: c.env.VAPID_PUBLIC_KEY || null,
+    subscriptionsCount: subs.length,
+  });
 });
-app.use('/api/parcels', async (c, next) => {
-  if (!(await isDashboardAuthenticated(c, getCookie(c, 'colis_session')))) {
-    return c.json({ error: 'Authentification requise' }, 401);
+
+app.post('/api/push/subscribe', async (c) => {
+  const body = (await c.req.json()) as { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
+  if (!body.endpoint || !body.keys?.p256dh || !body.keys?.auth) {
+    return c.json({ error: 'Abonnement Web Push incomplet' }, 400);
   }
-  await next();
+  await savePushSubscription(c.env.DB, {
+    endpoint: body.endpoint,
+    p256dh: body.keys.p256dh,
+    auth: body.keys.auth,
+    userAgent: c.req.header('User-Agent') || null,
+  });
+  return c.json({ ok: true });
 });
-app.use('/api/quotas', async (c, next) => {
-  if (!(await isDashboardAuthenticated(c, getCookie(c, 'colis_session')))) {
-    return c.json({ error: 'Authentification requise' }, 401);
+
+app.post('/api/push/unsubscribe', async (c) => {
+  const body = (await c.req.json()) as { endpoint?: string };
+  if (body.endpoint) {
+    await deletePushSubscription(c.env.DB, body.endpoint);
   }
-  await next();
+  return c.json({ ok: true });
 });
-app.use('/api/messages', async (c, next) => {
-  if (!(await isDashboardAuthenticated(c, getCookie(c, 'colis_session')))) {
-    return c.json({ error: 'Authentification requise' }, 401);
-  }
-  await next();
+
+app.post('/api/push/test', async (c) => {
+  const result = await sendPushToAll(c.env.DB, c.env, {
+    title: '📦 ColisTrack — Notifications actives !',
+    body: 'Tu seras prévenu dès qu’un colis est en livraison, à retirer (avec le code) ou livré.',
+    url: '/',
+    tag: 'colistrack-test',
+  });
+  return c.json({ ok: true, ...result });
 });
 
 // Parcels CRUD
@@ -343,6 +442,8 @@ app.post('/api/parcels', async (c) => {
     tracking_url?: string;
     status?: ParcelStatus;
     estimated_delivery?: string;
+    items?: string[];
+    delivery_address?: string;
     pickup_code?: string;
     pickup_location?: string;
     pickup_address?: string;
@@ -368,7 +469,7 @@ app.post('/api/parcels', async (c) => {
 
 app.patch('/api/parcels/:id', async (c) => {
   const id = c.req.param('id');
-  const existing = await c.env.DB.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(id).first<Parcel>();
+  const existing = await getParcelWithEvents(c.env.DB, id);
   if (!existing) return c.json({ error: 'Colis introuvable' }, 404);
 
   const body = (await c.req.json()) as Partial<Parcel>;
@@ -379,6 +480,7 @@ app.patch('/api/parcels/:id', async (c) => {
     body.tracking_url !== undefined
       ? buildTrackingUrl(normalized.code, tn, body.tracking_url)
       : buildTrackingUrl(normalized.code, tn, existing.tracking_url);
+  const nextItems = body.items !== undefined ? body.items.map((x) => x.trim()).filter(Boolean) : existing.items;
 
   await c.env.DB.prepare(
     `UPDATE parcels SET
@@ -392,6 +494,8 @@ app.patch('/api/parcels/:id', async (c) => {
       status = ?,
       status_detail = ?,
       estimated_delivery = ?,
+      items = ?,
+      delivery_address = ?,
       pickup_code = ?,
       pickup_location = ?,
       pickup_address = ?,
@@ -412,6 +516,8 @@ app.patch('/api/parcels/:id', async (c) => {
       body.status || existing.status,
       body.status_detail !== undefined ? body.status_detail : existing.status_detail,
       body.estimated_delivery !== undefined ? body.estimated_delivery : existing.estimated_delivery,
+      nextItems.length > 0 ? JSON.stringify(nextItems) : null,
+      body.delivery_address !== undefined ? body.delivery_address : existing.delivery_address,
       body.pickup_code !== undefined ? body.pickup_code : existing.pickup_code,
       body.pickup_location !== undefined ? body.pickup_location : existing.pickup_location,
       body.pickup_address !== undefined ? body.pickup_address : existing.pickup_address,
@@ -434,7 +540,7 @@ app.delete('/api/parcels/:id', async (c) => {
 
 app.post('/api/parcels/:id/sync', async (c) => {
   const id = c.req.param('id');
-  const parcel = await c.env.DB.prepare(`SELECT * FROM parcels WHERE id = ?`).bind(id).first<Parcel>();
+  const parcel = await getParcelWithEvents(c.env.DB, id);
   if (!parcel) return c.json({ error: 'Colis introuvable' }, 404);
   const sync = await syncParcelWithCarrierApi(c.env, parcel);
   return c.json({ parcel: await getParcelWithEvents(c.env.DB, id), sync });
@@ -458,13 +564,12 @@ app.all('*', async (c) => {
   return c.text('Not found', 404);
 });
 
-// Cron Trigger: poll active La Poste parcels & stale 17TRACK/Ship24 parcels + auto-archive old delivered parcels
+// Cron Trigger
 async function runScheduledSync(env: WorkerEnv) {
   const parcels = await listParcels(env.DB, false);
   const nowMs = Date.now();
 
   for (const p of parcels) {
-    // Auto-archive delivered parcels older than 7 days
     if (p.status === 'delivered') {
       const updatedMs = Date.parse(p.updated_at);
       if (!Number.isNaN(updatedMs) && nowMs - updatedMs > 7 * 24 * 60 * 60 * 1000) {
@@ -475,7 +580,6 @@ async function runScheduledSync(env: WorkerEnv) {
 
     if (!p.tracking_number) continue;
 
-    // Poll La Poste every cron run (30 min), poll 17TRACK/Ship24 at most every 3 hours (backup to webhooks)
     const lastSyncMs = p.tracker_last_sync_at ? Date.parse(p.tracker_last_sync_at) : 0;
     const minIntervalMs = p.tracker_provider === 'laposte' || p.tracker_provider === 'none' ? 25 * 60 * 1000 : 3 * 60 * 60 * 1000;
     if (nowMs - lastSyncMs >= minIntervalMs) {

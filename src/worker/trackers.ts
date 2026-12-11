@@ -8,11 +8,15 @@ import {
   incrementQuota,
   updateParcelTrackerMeta,
 } from './db';
+import { notifyIfImportantStatusChange } from './webpush';
 
 export interface WorkerEnv {
   DB: D1Database;
   ASSETS?: Fetcher;
   APP_PASSWORD?: string;
+  SESSION_SECRET?: string;
+  GOOGLE_CLIENT_ID?: string;
+  ALLOWED_EMAIL?: string;
   INGEST_SECRET?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
@@ -20,6 +24,9 @@ export interface WorkerEnv {
   SEVENTEENTRACK_API_KEY?: string;
   SHIP24_API_KEY?: string;
   SHIP24_WEBHOOK_SECRET?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_JWK?: string;
+  NTFY_TOPIC?: string;
   LAPOSTE_MONTHLY_LIMIT?: string;
   SEVENTEENTRACK_MONTHLY_LIMIT?: string;
   SHIP24_MONTHLY_LIMIT?: string;
@@ -53,7 +60,7 @@ export async function getProvidersQuotaStatus(env: WorkerEnv): Promise<ProviderQ
       month_key: monthKey,
       used_count: lpUsed,
       monthly_limit: lpLimit,
-      description: 'API officielle Okapi Suivi v2 (gratuite, priorité 1 pour le groupe La Poste)',
+      description: 'API officielle Okapi Suivi v2 (compte La Poste Pro requis — sinon géré par 17TRACK)',
     },
     {
       provider: '17track',
@@ -62,7 +69,7 @@ export async function getProvidersQuotaStatus(env: WorkerEnv): Promise<ProviderQ
       month_key: monthKey,
       used_count: t17Used,
       monthly_limit: t17Limit,
-      description: '100 colis gratuits/mois (Mondial Relay, DPD, DHL, UPS, GLS, FedEx, Colis Privé...)',
+      description: '100 colis gratuits/mois (Colissimo, Chronopost, Mondial Relay, DPD, DHL, UPS, GLS, Colis Privé...)',
     },
     {
       provider: 'ship24',
@@ -114,7 +121,6 @@ export async function syncParcelWithCarrierApi(env: WorkerEnv, parcel: Parcel): 
     if (used < t17Limit) {
       const res = await registerAndFetch17Track(env, parcel, tn, t17Limit);
       if (res.synced) return res;
-      // Fall through to Ship24 if 17TRACK rejected/failed
     }
   }
 
@@ -206,7 +212,10 @@ async function syncLaPoste(env: WorkerEnv, parcel: Parcel, trackingNumber: strin
     });
   }
 
-  await updateParcelTrackerMeta(env.DB, parcel.id, 'laposte', trackingNumber, latestStatus, latestDetail);
+  const updated = await updateParcelTrackerMeta(env.DB, parcel.id, 'laposte', trackingNumber, latestStatus, latestDetail);
+  if (updated) {
+    await notifyIfImportantStatusChange(env.DB, env, updated.previousStatus, updated.parcel);
+  }
   return {
     synced: true,
     provider: 'laposte',
@@ -248,7 +257,9 @@ const CARRIER_CODE_TO_17TRACK: Record<string, number> = {
 };
 
 function extractFrenchPostalCode(parcel: Parcel): string | null {
-  const candidates = [parcel.pickup_address, parcel.pickup_location, parcel.notes].filter(Boolean).join(' ');
+  const candidates = [parcel.delivery_address, parcel.pickup_address, parcel.pickup_location, parcel.notes]
+    .filter(Boolean)
+    .join(' ');
   const m = candidates.match(/\b((?:0[1-9]|[1-8]\d|9[0-8])\d{3})\b/);
   return m ? m[1] : null;
 }
@@ -290,7 +301,6 @@ async function registerAndFetch17Track(env: WorkerEnv, parcel: Parcel, trackingN
 
   const accepted = regData.data?.accepted || [];
   const rejected = regData.data?.rejected || [];
-  // Error code -18019901 means already registered in 17TRACK -> still usable!
   const alreadyRegistered = rejected.some((r) => r.error?.code === -18019901);
 
   if (accepted.length === 0 && !alreadyRegistered) {
@@ -329,10 +339,10 @@ async function fetch17TrackInfo(env: WorkerEnv, parcel: Parcel, trackingNumber: 
     return { synced: true, provider: '17track', reason: 'Enregistré sur 17TRACK (en attente de données)', eventsAdded: 0 };
   }
 
-  return ingest17TrackItem(env.DB, parcel.id, item);
+  return ingest17TrackItem(env, parcel.id, item);
 }
 
-async function ingest17TrackItem(db: D1Database, parcelId: string, item: Record<string, unknown>): Promise<SyncResult> {
+async function ingest17TrackItem(env: WorkerEnv, parcelId: string, item: Record<string, unknown>): Promise<SyncResult> {
   const trackInfo = (item.track_info || {}) as Record<string, unknown>;
   const latestStatusObj = (trackInfo.latest_status || {}) as { status?: string; sub_status_descr?: string };
   const latestEventObj = (trackInfo.latest_event || {}) as { description?: string; location?: string; time_iso?: string };
@@ -349,7 +359,7 @@ async function ingest17TrackItem(db: D1Database, parcelId: string, item: Record<
 
   const events = trackingObj.providers?.[0]?.events || [];
   for (const ev of events) {
-    await addParcelEvent(db, {
+    await addParcelEvent(env.DB, {
       parcel_id: parcelId,
       source: '17track',
       source_ref: `${ev.time_iso || ''}_${(ev.description || '').slice(0, 40)}`,
@@ -360,7 +370,10 @@ async function ingest17TrackItem(db: D1Database, parcelId: string, item: Record<
     });
   }
 
-  await updateParcelTrackerMeta(db, parcelId, '17track', null, status, detail, eta);
+  const updated = await updateParcelTrackerMeta(env.DB, parcelId, '17track', null, status, detail, eta);
+  if (updated) {
+    await notifyIfImportantStatusChange(env.DB, env, updated.previousStatus, updated.parcel);
+  }
   return {
     synced: true,
     provider: '17track',
@@ -378,7 +391,7 @@ export async function handle17TrackWebhook(env: WorkerEnv, payload: Record<strin
   const parcel = await findExistingParcel(env.DB, { trackingNumber: number });
   if (!parcel) return { updated: false };
 
-  await ingest17TrackItem(env.DB, parcel.id, data);
+  await ingest17TrackItem(env, parcel.id, data);
   return { updated: true };
 }
 
@@ -418,7 +431,7 @@ async function registerAndFetchShip24(env: WorkerEnv, parcel: Parcel, trackingNu
   }
 
   await incrementQuota(env.DB, 'ship24', limit);
-  return ingestShip24Tracking(env.DB, parcel.id, tracking);
+  return ingestShip24Tracking(env, parcel.id, tracking);
 }
 
 async function fetchShip24Results(env: WorkerEnv, parcel: Parcel, trackerId: string): Promise<SyncResult> {
@@ -431,10 +444,10 @@ async function fetchShip24Results(env: WorkerEnv, parcel: Parcel, trackerId: str
   const json = (await resp.json()) as { data?: { trackings?: Array<Record<string, unknown>> } };
   const tracking = json.data?.trackings?.[0];
   if (!tracking) return { synced: false, provider: 'ship24', reason: 'Aucun résultat Ship24', eventsAdded: 0 };
-  return ingestShip24Tracking(env.DB, parcel.id, tracking);
+  return ingestShip24Tracking(env, parcel.id, tracking);
 }
 
-async function ingestShip24Tracking(db: D1Database, parcelId: string, tracking: Record<string, unknown>): Promise<SyncResult> {
+async function ingestShip24Tracking(env: WorkerEnv, parcelId: string, tracking: Record<string, unknown>): Promise<SyncResult> {
   const tracker = (tracking.tracker || {}) as { trackerId?: string };
   const shipment = (tracking.shipment || {}) as {
     statusMilestone?: string;
@@ -453,7 +466,7 @@ async function ingestShip24Tracking(db: D1Database, parcelId: string, tracking: 
   const detail = events[0]?.status || null;
 
   for (const ev of events) {
-    await addParcelEvent(db, {
+    await addParcelEvent(env.DB, {
       parcel_id: parcelId,
       source: 'ship24',
       source_ref: ev.eventId || `${ev.occurrenceDatetime || ''}_${(ev.status || '').slice(0, 40)}`,
@@ -464,7 +477,10 @@ async function ingestShip24Tracking(db: D1Database, parcelId: string, tracking: 
     });
   }
 
-  await updateParcelTrackerMeta(db, parcelId, 'ship24', tracker.trackerId || null, status, detail, eta);
+  const updated = await updateParcelTrackerMeta(env.DB, parcelId, 'ship24', tracker.trackerId || null, status, detail, eta);
+  if (updated) {
+    await notifyIfImportantStatusChange(env.DB, env, updated.previousStatus, updated.parcel);
+  }
   return {
     synced: true,
     provider: 'ship24',
@@ -485,7 +501,7 @@ export async function handleShip24Webhook(env: WorkerEnv, payload: Record<string
     if (!tracker.trackingNumber) continue;
     const parcel = await findExistingParcel(env.DB, { trackingNumber: tracker.trackingNumber });
     if (!parcel) continue;
-    await ingestShip24Tracking(env.DB, parcel.id, t);
+    await ingestShip24Tracking(env, parcel.id, t);
     updated++;
   }
 
