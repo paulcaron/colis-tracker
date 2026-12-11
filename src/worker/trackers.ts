@@ -231,14 +231,49 @@ function map17TrackStatus(statusStr?: string): ParcelStatus {
   return 'in_transit';
 }
 
+const CARRIER_CODE_TO_17TRACK: Record<string, number> = {
+  colissimo: 6051,
+  laposte: 6051,
+  chronopost: 100273,
+  shop2shop: 100273,
+  mondial_relay: 100304,
+  colis_prive: 100027,
+  dpd: 100072,
+  gls: 101272,
+  vinted_go: 101020,
+  dhl: 100001,
+  ups: 100002,
+  fedex: 100003,
+  cainiao: 190271,
+};
+
+function extractFrenchPostalCode(parcel: Parcel): string | null {
+  const candidates = [parcel.pickup_address, parcel.pickup_location, parcel.notes].filter(Boolean).join(' ');
+  const m = candidates.match(/\b((?:0[1-9]|[1-8]\d|9[0-8])\d{3})\b/);
+  return m ? m[1] : null;
+}
+
 async function registerAndFetch17Track(env: WorkerEnv, parcel: Parcel, trackingNumber: string, limit: number): Promise<SyncResult> {
+  const carrier17 = parcel.carrier_code ? CARRIER_CODE_TO_17TRACK[parcel.carrier_code] : undefined;
+  const postalCode = extractFrenchPostalCode(parcel);
+
+  const payloadItem: Record<string, unknown> = { number: trackingNumber };
+  if (carrier17) {
+    payloadItem.carrier = carrier17;
+  } else {
+    payloadItem.auto_detection = true;
+  }
+  if (postalCode && (parcel.carrier_code === 'colis_prive' || parcel.carrier_code === 'mondial_relay' || parcel.carrier_code === 'gls')) {
+    payloadItem.param = postalCode;
+  }
+
   const regResp = await fetch('https://api.17track.net/track/v2.2/register', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       '17token': env.SEVENTEENTRACK_API_KEY!,
     },
-    body: JSON.stringify([{ number: trackingNumber }]),
+    body: JSON.stringify([payloadItem]),
   });
 
   if (!regResp.ok) {
